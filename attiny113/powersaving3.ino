@@ -1,103 +1,135 @@
 /*
 ================================================================================
-POWER TUNING GUIDE (READ THIS FIRST)
+TRAP MONITOR - ATtiny13 / ATtiny13A + DX-LR02 LoRa
 ================================================================================
 
-These are the ONLY areas you should change to reduce power safely:
+OPERATING MODES (SELECTED AT POWER-ON)
+--------------------------------------
+The trap input (pin 3, PB4) is read once when the battery is connected.
+The mode chosen at power-on stays until the battery is disconnected.
 
+  TRAP INPUT AT POWER-ON        MODE          BEHAVIOUR
+  ---------------------------   -----------   ------------------------------------
+  Closed to GND (reports T)     TEST MODE     Radio stays on permanently.
+                                              One message every 5 seconds.
+                                              Use for setup and range testing.
+
+  Open circuit (reports S)      NORMAL MODE   Sends immediately at power-on,
+                                              then once every 12 hours.
+                                              Radio is powered only to send.
+                                              Lowest battery drain.
+
+To change mode: set the trap input as required, disconnect the battery,
+then reconnect it.
+
+MESSAGE FORMAT
+--------------
+  <state><battery ADC>\r\n     e.g.  S761   or   T758
+
+  state        S = safe (input open)       T = triggered (input closed)
+  battery ADC  lowest reading taken while the radio was transmitting
+               on the previous send (0 on the first send after power-on)
+
+  Test mode sends 1 copy per message.
+  Normal mode sends 3 copies, 1.5 s apart, to improve the chance of reception.
+
+PINOUT (8-pin DIP / SOIC)
 -------------------------
-1. TRANSMIT FREQUENCY
--------------------------
-#define WDT_CYCLES
+  1 PB5  RESET (10k pull-up)        5 PB0  unused (pulled up)
+  2 PB3  UART TX -> DX-LR02 RXD     6 PB1  radio power (HIGH = on, low-side MOSFET)
+  3 PB4  trap input (to GND)        7 PB2  ADC1 battery divider
+  4 GND                             8 VCC  3V3
 
-- Each watchdog cycle ≈ 8 seconds
-- Transmission interval = WDT_CYCLES × 8s
+SERIAL: 9600 baud, 8 data bits, no parity, 1 stop bit
 
-Examples:
-  1   → ~8 seconds
-  8   → ~64 seconds
-  30  → ~4 minutes
-  225 → ~30 minutes
+TUNING
+------
+  TEST_WDT_CYCLES     test interval, 1 s per cycle             (5    = ~5 s)
+  NORMAL_WDT_CYCLES   normal interval, 8 s per cycle           (5400 = ~12 h)
+                      e.g. 450 = ~1 h, 2700 = ~6 h, 10800 = ~24 h
+  NORMAL_COPIES       copies sent per normal-mode message      (3)
+  COPY_GAP_MS         gap between copies                       (1500 ms)
+  RADIO_BOOT_MS       radio start-up time in normal mode       (2000 ms)
+  POST_TX_MS          hold after last copy before power-off    (1000 ms)
+  OSCCAL_TRIM         clock trim if characters arrive garbled  (0)
 
--------------------------
-2. NUMBER OF RETRIES
--------------------------
-#define TX_RETRIES
-
-3 → safest
-2 → good compromise
-1 → lowest power
-
--------------------------
-3. RADIO BOOT TIME
--------------------------
-_delay_ms(2000);
-
-2000 ms → very safe
-1500 ms → usually fine
-1000 ms → possible
-
--------------------------
-4. GAP BETWEEN RETRIES
--------------------------
-_delay_ms(300);
-
-300 ms → safe
-200 ms → often fine
-
--------------------------
-5. POST-TRANSMIT DELAY
--------------------------
-_delay_ms(1000);
-
-1000 ms → safe
-700 ms → often fine
-
--------------------------
-6. ADC USAGE
--------------------------
-_delay_ms(5);
-
-5 ms → safe
-2 ms → often fine
+The watchdog timer is accurate to about +/-10%, so a 12-hour interval
+may run between roughly 11 and 13 hours.
 
 ================================================================================
 */
+
+// ================= TARGET: ATtiny13 / ATtiny13A =================
+// Default fuse clock 9.6 MHz / 8 = 1.2 MHz
+
+#ifndef F_CPU
+#define F_CPU 1200000UL
+#endif
 
 #include <avr/io.h>
 #include <avr/interrupt.h>
 #include <avr/sleep.h>
 #include <avr/wdt.h>
 #include <util/delay.h>
+#include <util/atomic.h>
 
 #ifndef WDIE
 #define WDIE 6
 #endif
 
-// ================= CONFIG =================
+// ATtiny13A has a power reduction register, the original ATtiny13 does not
+#if defined(PRR)
+#define ADC_POWER_ON()   (PRR &= ~(1 << PRADC))
+#define ADC_POWER_OFF()  (PRR |=  (1 << PRADC))
+#define TIMER0_OFF()     (PRR |=  (1 << PRTIM0))
+#else
+#define ADC_POWER_ON()
+#define ADC_POWER_OFF()
+#define TIMER0_OFF()
+#endif
+
+// ================= PINS =================
 #define TX_PIN     PB3
 #define RADIO_PWR  PB1
 #define TRAP_PIN   PB4
-#define VBAT_ADC   1
+#define VBAT_ADC   1          // ADC1 = PB2
 
-// ================= POWER TUNING =================
-#define TX_RETRIES 3
+// ================= TIMING =================
+#define TEST_WDT_CYCLES     5        // 1 s watchdog x 5    = 5 s
+#define NORMAL_WDT_CYCLES   5400     // 8 s watchdog x 5400 = 12 h
 
-// 225 × 8s ≈ 30 minutes
-#define WDT_CYCLES 225
+#define TEST_COPIES         1
+#define NORMAL_COPIES       3
+#define COPY_GAP_MS         1500
+#define POST_TX_MS          1000
+#define RADIO_BOOT_MS       2000
+#define ADC_SETTLE_MS       5
+#define TRAP_DEBOUNCE       5        // matching reads required, 1 ms apart
+
+#define OSCCAL_TRIM         0
+
+// Watchdog prescaler settings
+#define WDT_1S   ((1 << WDP2) | (1 << WDP1))
+#define WDT_8S   ((1 << WDP3) | (1 << WDP0))
+
+// ================= UART TIMING =================
+#define BAUD           9600UL
+#define BIT_CYCLES     ((F_CPU + BAUD / 2) / BAUD)
+#define TX_LOOP_CYCLES 11     // measured from compiled code: 9-12 cycles per bit outside the delay
 
 // ================= GLOBALS =================
-volatile uint8_t wdtCounter = 0;
+volatile uint16_t wdtCounter = 0;
 
 uint16_t lowestLoadedADC = 0;
 uint8_t firstTransmission = 1;
+uint8_t testMode = 0;
 
 // ================= WATCHDOG =================
 ISR(WDT_vect) {
     wdtCounter++;
 }
 
-void setupWatchdog() {
+void setupWatchdog(uint8_t prescaler) {
 
     cli();
 
@@ -105,8 +137,8 @@ void setupWatchdog() {
 
     WDTCR |= (1 << WDCE) | (1 << WDE);
 
-    // ~8 second watchdog
-    WDTCR = (1 << WDIE) | (1 << WDP3) | (1 << WDP0);
+    // Interrupt mode only, no reset
+    WDTCR = (1 << WDIE) | prescaler;
 
     sei();
 }
@@ -123,32 +155,26 @@ void goToSleep() {
     sleep_disable();
 }
 
-// ================= UART =================
-void txBit(uint8_t b) {
-
-    if (b) PORTB |= (1 << TX_PIN);
-    else   PORTB &= ~(1 << TX_PIN);
-
-    _delay_us(99);
-}
-
+// ================= UART (CYCLE-TIMED) =================
+// 10-bit frame: start bit, 8 data bits LSB first, stop bit
 void txByte(uint8_t b) {
 
-    txBit(0);
+    uint16_t frame = ((uint16_t)b << 1) | 0x200;
 
-    for (uint8_t i = 0; i < 8; i++) {
+    uint8_t sreg = SREG;
+    cli();
 
-        txBit(b & 1);
+    for (uint8_t i = 0; i < 10; i++) {
 
-        b >>= 1;
+        if (frame & 1) PORTB |= (1 << TX_PIN);
+        else           PORTB &= ~(1 << TX_PIN);
+
+        frame >>= 1;
+
+        __builtin_avr_delay_cycles(BIT_CYCLES - TX_LOOP_CYCLES);
     }
 
-    txBit(1);
-}
-
-void txString(const char *s) {
-
-    while (*s) txByte(*s++);
+    SREG = sreg;
 }
 
 void txInt(uint16_t val) {
@@ -157,33 +183,25 @@ void txInt(uint16_t val) {
 
     uint8_t i = 0;
 
-    if (val == 0) {
-
-        txByte('0');
-
-        return;
-    }
-
-    while (val > 0) {
+    do {
 
         buf[i++] = '0' + (val % 10);
 
         val /= 10;
-    }
+
+    } while (val > 0);
 
     while (i--) txByte(buf[i]);
 }
 
+// ================= DELAY =================
+void delayMs(uint16_t ms) {
+
+    while (ms--) _delay_ms(1);
+}
+
 // ================= ADC =================
 uint16_t readADC() {
-
-    ADMUX = VBAT_ADC;
-
-    ADMUX |= (1 << REFS0);
-
-    ADCSRA = (1 << ADEN) | (1 << ADPS1) | (1 << ADPS0);
-
-    _delay_ms(5);
 
     ADCSRA |= (1 << ADSC);
 
@@ -192,64 +210,115 @@ uint16_t readADC() {
     return ADC;
 }
 
-// ================= SEND =================
-void sendData() {
+void adcOn() {
 
-    uint8_t trap = (PINB & (1 << TRAP_PIN)) ? 0 : 1;
+    ADC_POWER_ON();
 
-    // ===== POWER RADIO =====
-    PORTB |= (1 << RADIO_PWR);
+    ADMUX = (1 << REFS0) | VBAT_ADC;
 
-    // ===== RADIO BOOT TIME =====
-    for (uint16_t i = 0; i < 2000; i++) {
-        _delay_ms(1);
-    }
+    ADCSRA = (1 << ADEN) | (1 << ADPS1) | (1 << ADPS0);
 
-    // ===== TRACK LOWEST ADC DURING LOAD =====
-    uint16_t currentLowest = 1023;
+    delayMs(ADC_SETTLE_MS);
 
-    for (uint8_t i = 0; i < TX_RETRIES; i++) {
+    // Discard first conversion after enabling
+    readADC();
+}
 
-        // ===== STATUS CHARACTER =====
-        if (trap) txByte('T');
-        else      txByte('S');
+void adcOff() {
 
-        // ===== SEND PREVIOUS LOWEST ADC =====
-        if (firstTransmission) {
-            txString("0");
-        } else {
-            txInt(lowestLoadedADC);
-        }
+    ADCSRA = 0;
 
-        txString("\r\n");
+    ADC_POWER_OFF();
+}
 
-        // ===== SAMPLE ADC DURING ACTIVE RADIO LOAD =====
-        for (uint16_t d = 0; d < 300; d++) {
+// ================= SAMPLE FOR A FIXED TIME =================
+void sampleLowest(uint16_t ms, uint16_t *lowest) {
 
-            uint16_t adc = readADC();
-
-            if (adc < currentLowest) {
-                currentLowest = adc;
-            }
-
-            _delay_ms(1);
-        }
-    }
-
-    // ===== FINAL LOAD SAMPLING =====
-    for (uint16_t d = 0; d < 1000; d++) {
+    for (uint16_t d = 0; d < ms; d++) {
 
         uint16_t adc = readADC();
 
-        if (adc < currentLowest) {
-            currentLowest = adc;
+        if (adc < *lowest) {
+            *lowest = adc;
         }
 
         _delay_ms(1);
     }
+}
 
-    // ===== POWER RADIO OFF =====
-    PORTB &= ~(1 << RADIO_PWR);
+// ================= TRAP INPUT (DEBOUNCED) =================
+// Returns 1 = triggered (input closed to GND), 0 = safe (input open)
+uint8_t readTrap() {
+
+    uint8_t last = (PINB & (1 << TRAP_PIN)) ? 0 : 1;
+    uint8_t stable = 0;
+
+    while (stable < TRAP_DEBOUNCE) {
+
+        _delay_ms(1);
+
+        uint8_t now = (PINB & (1 << TRAP_PIN)) ? 0 : 1;
+
+        if (now == last) {
+            stable++;
+        } else {
+            last = now;
+            stable = 0;
+        }
+    }
+
+    return last;
+}
+
+// ================= SEND =================
+void sendData() {
+
+    uint8_t trap = readTrap();
+    uint8_t copies = testMode ? TEST_COPIES : NORMAL_COPIES;
+
+    // ===== POWER RADIO (NORMAL MODE ONLY) =====
+    if (!testMode) {
+
+        PORTB |= (1 << RADIO_PWR);
+
+        delayMs(RADIO_BOOT_MS);
+    }
+
+    // ===== ADC ON FOR LOAD SAMPLING =====
+    adcOn();
+
+    uint16_t currentLowest = 1023;
+
+    for (uint8_t i = 0; i < copies; i++) {
+
+        // ===== STATUS CHARACTER =====
+        txByte(trap ? 'T' : 'S');
+
+        // ===== PREVIOUS LOWEST ADC =====
+        txInt(firstTransmission ? 0 : lowestLoadedADC);
+
+        txByte('\r');
+        txByte('\n');
+
+        // ===== SAMPLE ADC BETWEEN COPIES =====
+        if (i < copies - 1) {
+            sampleLowest(COPY_GAP_MS, &currentLowest);
+        }
+    }
+
+    // ===== HOLD UNTIL LAST PACKET IS ON AIR =====
+    sampleLowest(POST_TX_MS, &currentLowest);
+
+    // ===== ADC OFF BEFORE SLEEP =====
+    adcOff();
+
+    // ===== POWER RADIO OFF (NORMAL MODE ONLY) =====
+    // TX stays HIGH: the radio's VCC remains at 3V3 when its ground is
+    // switched off, so a HIGH TX line keeps zero volts across its RX pin
+    if (!testMode) {
+
+        PORTB &= ~(1 << RADIO_PWR);
+    }
 
     // ===== SAVE LOWEST ADC FOR NEXT TRANSMISSION =====
     lowestLoadedADC = currentLowest;
@@ -260,22 +329,54 @@ void sendData() {
 // ================= SETUP =================
 void setup() {
 
-    // ===== UART TX =====
+    // ===== CLOCK TRIM FOR UART ACCURACY =====
+    OSCCAL = (uint8_t)(OSCCAL + OSCCAL_TRIM);
+
+    // ===== UNUSED PERIPHERALS OFF =====
+    TIMER0_OFF();
+    ACSR = (1 << ACD);     // analog comparator off
+    DIDR0 = (1 << ADC1D);  // digital input off on the battery ADC pin
+    adcOff();
+
+    // ===== UART TX (ALWAYS IDLES HIGH) =====
     DDRB |= (1 << TX_PIN);
 
     PORTB |= (1 << TX_PIN);
 
-    // ===== RADIO POWER =====
+    // ===== RADIO POWER (OFF) =====
     DDRB |= (1 << RADIO_PWR);
 
     PORTB &= ~(1 << RADIO_PWR);
 
-    // ===== TRAP INPUT =====
+    // ===== TRAP INPUT WITH PULL-UP =====
     DDRB &= ~(1 << TRAP_PIN);
 
     PORTB |= (1 << TRAP_PIN);
 
-    setupWatchdog();
+    // ===== UNUSED PINS PULLED UP TO STOP FLOATING =====
+    DDRB &= ~((1 << PB0) | (1 << PB5));
+
+    PORTB |= (1 << PB0) | (1 << PB5);
+
+    // ===== LET PULL-UP SETTLE, THEN SELECT MODE =====
+    delayMs(10);
+
+    testMode = readTrap();
+
+    if (testMode) {
+
+        // TEST MODE: radio on permanently, 1 s watchdog
+        PORTB |= (1 << RADIO_PWR);
+
+        delayMs(RADIO_BOOT_MS);
+
+        setupWatchdog(WDT_1S);
+
+    } else {
+
+        // NORMAL MODE: radio switched per send, 8 s watchdog
+        setupWatchdog(WDT_8S);
+    }
 
     // ===== SEND ON BOOT =====
     sendData();
@@ -286,12 +387,20 @@ int main(void) {
 
     setup();
 
+    uint16_t interval = testMode ? TEST_WDT_CYCLES : NORMAL_WDT_CYCLES;
+
     while (1) {
 
-        if (wdtCounter >= WDT_CYCLES) {
+        uint8_t due = 0;
 
-            wdtCounter = 0;
+        ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+            if (wdtCounter >= interval) {
+                wdtCounter = 0;
+                due = 1;
+            }
+        }
 
+        if (due) {
             sendData();
         }
 
